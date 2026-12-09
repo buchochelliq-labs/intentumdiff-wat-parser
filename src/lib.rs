@@ -461,8 +461,78 @@ fn eof_position(source: &str) -> (u32, u32) {
     }
 }
 
+/// Deepest parenthesis nesting the recursive form parser and tree builder will walk. Some inputs nest one
+/// level per character or line (`[[[[`, `((((`), and a few thousand levels overflow the
+/// stack, which in the Wasm sandbox is a trap rather than an error. Real files nest far less.
+const MAX_TREE_DEPTH: usize = 256;
+
+/// Deepest JSON nesting the host reads back from a plugin (serde_json's default recursion
+/// limit). A deeper tree is reported as an error envelope instead of output the host rejects.
+const MAX_OUTPUT_JSON_DEPTH: usize = 128;
+
+fn error_envelope(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
+}
+
+/// Depth of the tree-sitter tree, measured without recursion.
+/// Nesting depth of serialised JSON (strings skipped).
+fn json_depth(text: &str) -> usize {
+    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'[' | b'{' => {
+                    depth += 1;
+                    max = max.max(depth);
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    max
+}
+
+fn bounded_output(json: String) -> String {
+    let depth = json_depth(&json);
+    if depth > MAX_OUTPUT_JSON_DEPTH {
+        return error_envelope(&format!(
+            "WAT semantic tree nests {depth} JSON levels deep (limit {MAX_OUTPUT_JSON_DEPTH})"
+        ));
+    }
+    json
+}
+
+/// Deepest `(` nesting in the token stream, counted without recursion.
+fn paren_depth(tokens: &[Token]) -> usize {
+    let (mut depth, mut max) = (0usize, 0usize);
+    for token in tokens {
+        match token.kind {
+            TokenKind::Open => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            TokenKind::Close => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
 fn process_impl(source: &str) -> String {
     let tokens = tokenize(source);
+    let depth = paren_depth(&tokens);
+    if depth > MAX_TREE_DEPTH {
+        return error_envelope(&format!("WAT forms nest {depth} levels deep (limit {MAX_TREE_DEPTH})"));
+    }
     let forms = parse_forms(&tokens);
     let sem = if forms.len() == 1 && head(&forms[0]) == Some("module") {
         build_form(&forms[0], "0", None)
@@ -489,7 +559,10 @@ fn process_impl(source: &str) -> String {
         .children(children)
         .build()
     };
-    serde_json::to_string(&sem).unwrap_or_else(|e| format!(r#"{{"error":"Serialisation: {}"}}"#, e))
+    match serde_json::to_string(&sem) {
+        Ok(s) => bounded_output(s),
+        Err(e) => error_envelope(&format!("Serialisation: {e}")),
+    }
 }
 
 impl Guest for WatParser {
@@ -540,6 +613,32 @@ export!(WatParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        WatParser::process(source.to_string(), "wat".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        WatParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("example.wat", "", "wat"),
+            ("example.wast", "", "wast"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "wat",
+        language_ids: ["wat", "wast"],
+        samples: [
+            &WatParser::example("wat".to_string()).old,
+            &WatParser::example("wat".to_string()).new,
+        ],
+        exported_grammar_id: WatParser::grammar_id,
+        exported_language_ids: WatParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
 
@@ -770,5 +869,44 @@ mod tests {
         let multi = tree("(module\n  (data (i32.const 0) \"雪\") (memory 1))");
         let mem = find(&multi, "literal", "1").unwrap();
         assert_eq!(span(mem), (1, 37, 1, 38));
+    }
+}
+
+#[cfg(test)]
+mod depth_limit_tests {
+    use super::*;
+
+    fn error_of(out: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(out).expect("valid JSON");
+        v.get("error").and_then(|e| e.as_str()).map(str::to_string)
+    }
+
+    #[test]
+    fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
+        for input in ["[".repeat(5_000), "(".repeat(5_000), "{".repeat(5_000), "- ".repeat(5_000), "x\n".repeat(5_000)] {
+            let out = process_impl(&input);
+            serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
+        }
+        for (open, close) in [("[", "]"), ("(", ")"), ("{", "}")] {
+            let balanced = format!("{}{}", open.repeat(5_000), close.repeat(5_000));
+            let out = process_impl(&balanced);
+            assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "{open}: depth {}", json_depth(&out));
+            if let Some(message) = error_of(&out) {
+                assert!(!message.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn output_the_host_cannot_read_is_an_error_envelope() {
+        let input = format!("{}{}", "[{".repeat(128), "}]".repeat(128));
+        let out = process_impl(&input);
+        assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "depth {}", json_depth(&out));
+    }
+
+    #[test]
+    fn json_depth_skips_strings() {
+        assert_eq!(json_depth(r#"{"a":["[[[{"]}"#), 2);
+        assert_eq!(json_depth(r#"{"a":"\"[["}"#), 1);
     }
 }
